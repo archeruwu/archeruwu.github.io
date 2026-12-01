@@ -1,14 +1,20 @@
-// this is yoinked from https://deathlobotomy.nekoweb.org
+// ListenBrainz version of the now playing / last played widget
+// original idea from https://deathlobotomy.nekoweb.org
 
-const LASTFM_API_KEY = "3ae3c03ca1fedcad05a41132e9306226"
-const username = "archer_uwu" // change username here
-const url = "https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&format=json&api_key=" + LASTFM_API_KEY + "&limit=1&user=" + username
+const username = "archer_uwu" //
+const LB_API = "https://api.listenbrainz.org/1/user/" + encodeURIComponent(username)
+const PROFILE_URL = "https://listenbrainz.org/user/" + encodeURIComponent(username) + "/"
 
-function httpGet(url) {
-    var xmlHttp = new XMLHttpRequest();
-    xmlHttp.open("GET", url, false);
-	xmlHttp.send(null);
-	return xmlHttp.responseText;
+// shown when a track has no cover art (keeps the 80x80 box from collapsing)
+const PLACEHOLDER_COVER =
+    "data:image/svg+xml;utf8," + encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">' +
+        '<rect width="80" height="80" fill="#222"/></svg>')
+
+async function lbGet(path) {
+    const res = await fetch(LB_API + path)
+    if (!res.ok) throw new Error("ListenBrainz returned " + res.status)
+    return (await res.json()).payload
 }
 
 function relativeTime(time, time_text) {
@@ -29,48 +35,93 @@ function relativeTime(time, time_text) {
         return "was listening " + hours + " hour" +
             ((hours != 1) ? "s" : "") + " ago:"
     }
-    if (time_diff >= SEC_IN_DAY)
-        return time_text
+    return time_text
 }
 
-var json = JSON.parse(httpGet(url));
-var last_track = json.recenttracks.track[0]
-var track = last_track.name
-var trackLink = last_track.url
-var artist = last_track.artist['#text']
-let relative_time = null
-if (last_track.date) {
-    var unix_date = last_track.date.uts
-    var date_text = last_track.date["#text"]
-    relative_time = relativeTime(unix_date, date_text)
+// "29 Nov 2026, 14:03" style, same look last.fm used for older plays
+function formatDate(unix) {
+    return new Date(unix * 1000).toLocaleString("en-GB", {
+        day: "numeric", month: "short", year: "numeric",
+        hour: "2-digit", minute: "2-digit", hour12: false
+    })
 }
-var now_playing = (last_track["@attr"] == undefined) ? false : true
-var imageLink = last_track.image[2]["#text"]
 
-trackElem = document.getElementById('track')
-artistElem = document.getElementById('artist')
-dateElem = document.getElementById('date')
-nowplayingElem = document.getElementById('now-playing')
-albumcoverElem = document.getElementById('album-cover')
+function getTrackLink(meta) {
+    const info = meta.additional_info || {}
+    const mapping = meta.mbid_mapping || {}
+    if (info.origin_url) return info.origin_url
+    const recording = mapping.recording_mbid || info.recording_mbid
+    if (recording) return "https://musicbrainz.org/recording/" + recording
+    return PROFILE_URL
+}
 
-trackLinkElem = document.createElement('a')
-trackLinkElem.id = "track"
-trackLinkElem.href = trackLink
-trackLinkElem.target = "_blank"
-trackLinkElem.textContent = track
+function getCoverLink(meta) {
+    const info = meta.additional_info || {}
+    const mapping = meta.mbid_mapping || {}
+    const release = mapping.caa_release_mbid || mapping.release_mbid || info.release_mbid
+    if (release) return "https://coverartarchive.org/release/" + release + "/front-250"
+    return PLACEHOLDER_COVER
+}
 
-userLinkElem = document.createElement('a')
-userLinkElem.href = "https://www.last.fm/user/" + username
-userLinkElem.target = "_blank"
-userLinkElem.textContent = (relative_time != null) ? relative_time : "currently playing:"
+async function updateNowPlaying() {
+    let listen = null
+    let now_playing = false
 
-trackElem.appendChild(trackLinkElem)
-artistElem.textContent = artist
-dateElem.appendChild(userLinkElem)
-albumcoverElem.src = imageLink
+    // is something playing right now
+    try {
+        const playing = await lbGet("/playing-now")
+        if (playing.playing_now && playing.listens.length > 0) {
+            listen = playing.listens[0]
+            now_playing = true
+        }
+    } catch (e) {
+        console.error(e)
+    }
 
-console.log(
-    "Artist: " + artist + "\n" +
-    "Track: " + track + "\n" +
-    "Date: " + relative_time + "\n" +
-    "Now playing: " + now_playing)
+    // otherwise fall back to the last listen
+    if (!listen) {
+        const recent = await lbGet("/listens?count=1")
+        if (!recent.listens || recent.listens.length === 0) return
+        listen = recent.listens[0]
+    }
+
+    const meta = listen.track_metadata
+    const track = meta.track_name
+    const artist = meta.artist_name
+    const trackLink = getTrackLink(meta)
+    const imageLink = getCoverLink(meta)
+
+    let relative_time = null
+    if (!now_playing && listen.listened_at) {
+        relative_time = relativeTime(listen.listened_at, formatDate(listen.listened_at))
+    }
+
+    const trackElem = document.getElementById('track')
+    const artistElem = document.getElementById('artist')
+    const dateElem = document.getElementById('date')
+    const albumcoverElem = document.getElementById('album-cover')
+
+    const trackLinkElem = document.createElement('a')
+    trackLinkElem.id = "track"
+    trackLinkElem.href = trackLink
+    trackLinkElem.target = "_blank"
+    trackLinkElem.textContent = track
+
+    const userLinkElem = document.createElement('a')
+    userLinkElem.href = PROFILE_URL
+    userLinkElem.target = "_blank"
+    userLinkElem.textContent = (relative_time != null) ? relative_time : "currently playing:"
+
+    trackElem.appendChild(trackLinkElem)
+    artistElem.textContent = artist
+    dateElem.appendChild(userLinkElem)
+    albumcoverElem.src = imageLink
+
+    console.log(
+        "Artist: " + artist + "\n" +
+        "Track: " + track + "\n" +
+        "Date: " + relative_time + "\n" +
+        "Now playing: " + now_playing)
+}
+
+updateNowPlaying().catch(e => console.error("couldn't load listenbrainz data:", e))
